@@ -1,0 +1,12 @@
+warehouse_dbt:
+  target: dev
+  outputs:
+    dev:
+      type: postgres
+      host: postgres
+      port: 5432
+      user: airflow
+      pass: airflow
+      dbname: warehouse
+      schema: staging
+      threads: 4
