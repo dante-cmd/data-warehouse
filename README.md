@@ -1,25 +1,48 @@
-# ETL Completo: API → Airflow → PostgreSQL → dbt
+# ELT E-commerce: OLTP PostgreSQL → Airflow → PostgreSQL (bronze/silver/gold)
 
-Pipeline ETL end-to-end que extrae datos desde una API pública, los procesa con Python, los orquesta con Apache Airflow (LocalExecutor), los almacena en PostgreSQL y los modela con dbt. Incluye notificaciones por email.
+Pipeline ELT que extrae las 12 tablas de la base OLTP de e-commerce, las carga crudas en la
+capa **bronze**, las transforma con **SQL dentro de PostgreSQL** (silver y gold) y valida la
+calidad de los datos en cada capa. Apache Airflow orquesta el flujo; Python solo extrae y carga.
 
 ## Arquitectura
 
 ```
-┌─────────────┐     ┌──────────────┐     ┌─────────────┐     ┌─────────────┐
-│  FakeStore  │────▶│    Airflow   │────▶│  PostgreSQL │────▶│     dbt     │
-│     API     │     │   (Python)   │     │    (raw)    │     │ (marts)     │
-└─────────────┘     └──────────────┘     └─────────────┘     └─────────────┘
-                              │
-                              ▼
-                        Notificación email
+┌──────────────┐     ┌──────────────┐
+│ PostgreSQL   │     │   Airflow    │
+│ OLTP (source)│────▶│ (orquestador)│
+└──────────────┘     └──────┬───────┘
+                            ▼
+               ┌─────────────────────────┐
+               │   PostgreSQL warehouse  │
+               │  ┌───────────────────┐  │
+               │  │ BRONZE (raw +     │  │
+               │  │  _batch_id,       │  │
+               │  │  _ingested_at)    │  │
+               │  └────────┬──────────┘  │
+               │           ▼             │
+               │  ┌───────────────────┐  │
+               │  │ SILVER (limpio)   │  │
+               │  └────────┬──────────┘  │
+               │           ▼             │
+               │  ┌───────────────────┐  │
+               │  │ GOLD (dims +      │  │
+               │  │  facts)           │  │
+               │  └───────────────────┘  │
+               └────────────┬────────────┘
+                            ▼
+                      BI / Analytics
 ```
+
+Principio clave: **Extract → Load raw → Transform inside PostgreSQL → Publish curated data**.
+No se usa pandas ni dbt; las transformaciones son SQL ejecutado por PostgreSQL.
 
 ## Stack tecnológico
 
-- **Apache Airflow 2.9.1** (LocalExecutor)
-- **PostgreSQL 15** (metadatos de Airflow + data warehouse)
-- **Python 3.11**
-- **dbt** (dbt-core + dbt-postgres)
+- **Apache Airflow 2.9.1** (LocalExecutor) — orquestación
+- **PostgreSQL 15** — origen OLTP (`source-db`), warehouse y transformaciones
+- **Python 3.11** — extracción incremental y carga (psycopg2)
+- **SQL** — transformaciones ELT
+- **pytest** — pruebas unitarias
 - **Docker & Docker Compose**
 
 ## Estructura del proyecto
@@ -27,28 +50,33 @@ Pipeline ETL end-to-end que extrae datos desde una API pública, los procesa con
 ```
 .
 ├── dags/
-│   └── etl_pipeline.py          # DAG principal
-├── dbt/
-│   ├── dbt_project.yml          # Configuración de dbt
-│   ├── profiles.yml             # Perfil de conexión a PostgreSQL
-│   ├── macros/
-│   │   └── generate_schema_name.sql  # Macro para schemas limpios
-│   └── models/
-│       ├── staging/             # Vistas de staging
-│       └── marts/               # Tablas dimensionales y de hechos
-├── etl/
-│   ├── extract.py               # Extracción desde API
-│   ├── transform.py             # Limpieza y normalización
-│   ├── load.py                  # Carga en PostgreSQL
-│   └── utils.py                 # Conexión y helpers
+│   └── ecommerce_daily.py        # DAG diario: extract → bronze → silver → gold
+├── src/
+│   ├── extract/
+│   │   └── postgres_extractor.py # Extracción incremental (watermarks) de 12 tablas
+│   ├── load/
+│   │   └── postgres_loader.py    # Upsert idempotente en bronze + watermarks
+│   ├── transform/
+│   │   └── sql_runner.py         # Ejecutor de archivos SQL por capa
+│   ├── utils/
+│   │   ├── config.py             # Configuración por variables de entorno
+│   │   └── logging.py
+│   └── pipeline.py               # metadata.pipeline_runs + chequeos de calidad
+├── sql/
+│   ├── silver/                   # 12 tablas limpias y deduplicadas desde bronze
+│   └── gold/                     # dim_date/customer/category/product/variant + facts
 ├── scripts/
-│   └── init_db.sql              # Esquema inicial del warehouse
-├── data/                        # Datos auxiliares (montado en contenedores)
-├── docker-compose.yml           # Orquestación de servicios
-├── Dockerfile                   # Imagen personalizada de Airflow
-├── requirements.txt             # Dependencias de Python
-├── .env.example                 # Plantilla de variables de entorno
-└── README.md                    # Esta guía
+│   ├── init_db.sql               # Warehouse: schemas + DDL bronze + metadata
+│   └── init_source_db.sql        # OLTP origen: esquema e-commerce + seed de desarrollo
+├── tests/
+│   └── unit/                     # Tests de extractor, config y loader
+├── data/
+├── docker-compose.yml
+├── Dockerfile
+├── requirements.txt
+├── pyproject.toml
+├── .env.example
+└── README.md
 ```
 
 ## Requisitos previos
@@ -59,97 +87,126 @@ Pipeline ETL end-to-end que extrae datos desde una API pública, los procesa con
 
 ## Levantar el entorno
 
-### 1. Clonar o ubicarse en el proyecto
-
-```bash
-cd data-warehouse
-```
-
-### 2. Configurar variables de entorno (opcional)
-
-Copia el archivo de ejemplo:
+### 1. Configurar variables de entorno
 
 ```bash
 cp .env.example .env
 ```
 
-Edita `.env` con tus credenciales SMTP si deseas recibir notificaciones:
+Edita `.env` si necesitas cambiar credenciales o habilitar SMTP.
 
-```bash
-SMTP_HOST=smtp.gmail.com
-SMTP_PORT=587
-SMTP_USER=tu_email@gmail.com
-SMTP_PASSWORD=tu_app_password
-ALERT_EMAIL=tu_email@gmail.com
-ADMIN_EMAIL=admin@example.com
-```
-
-> Para Gmail se recomienda generar una **App Password** en la configuración de seguridad de la cuenta.
-
-### 3. Inicializar y levantar los servicios
+### 2. Inicializar y levantar los servicios
 
 ```bash
 docker compose up --build -d
 ```
 
-La primera vez se construye la imagen de Airflow y se inicializa la base de datos.
+Servicios:
 
-### 4. Acceder a Airflow
+- **`source-db`**: PostgreSQL con la base OLTP `ecommerce` (esquema de la aplicación + seed
+  mínimo de desarrollo). Puerto `5433`.
+- **`postgres`**: PostgreSQL con la base `warehouse` (bronze/silver/gold/metadata) y los
+  metadatos de Airflow. Puerto `5432`.
+- **`airflow-webserver` / `airflow-scheduler`**: Airflow (LocalExecutor).
+
+### 3. Acceder a Airflow
 
 - URL: http://localhost:8080
 - Usuario: `admin`
 - Contraseña: `admin`
 
-Busca el DAG `etl_sales_pipeline`, actívalo y ejecútalo manualmente o espera a su ejecución programada (`@daily`).
+Busca el DAG `ecommerce_daily`, actívalo y ejecútalo manualmente o espera a su ejecución
+programada (todos los días a las 02:00).
 
-### 5. Ejecutar dbt manualmente
+## Flujo del DAG `ecommerce_daily`
 
-Si necesitas correr dbt fuera del DAG:
-
-```bash
-docker compose exec dbt bash
-cd /opt/airflow/dbt
-dbt debug --profiles-dir /opt/airflow/dbt
-dbt run --profiles-dir /opt/airflow/dbt --target-path /tmp/dbt_target --log-path /tmp/dbt_logs
-dbt test --profiles-dir /opt/airflow/dbt --target-path /tmp/dbt_target --log-path /tmp/dbt_logs
+```
+load_bronze → validate_bronze → transform_silver → validate_silver
+            → transform_gold → validate_gold → publish
 ```
 
-> Los contenedores de Airflow escriben los artefactos de dbt en `/tmp` para evitar problemas de permisos con el directorio montado del host.
+1. **`load_bronze`**: extrae las 12 tablas del OLTP y las carga en `bronze.*` con
+   `INSERT ... ON CONFLICT ... DO UPDATE` (idempotente). Las tablas con `updated_at`/`created_at`
+   se extraen **incrementalmente** usando `metadata.pipeline_watermarks`; el resto se reextrae
+   completo (la carga sigue siendo idempotente). Cada fila lleva `_batch_id`, `_ingested_at`
+   y `_source`; se abre un registro en `metadata.pipeline_runs`.
+2. **`validate_bronze`**: ids no nulos y tablas núcleo no vacías. Si falla, falla el DAG.
+3. **`transform_silver`**: ejecuta `sql/silver/*.sql` (deduplicación `DISTINCT ON`,
+   normalización, filtros de validez e integridad referencial) dentro de transacciones.
+4. **`validate_silver`**: unicidad de ids, FKs (`order_items → orders`, `payments → orders`),
+   `rating BETWEEN 1 AND 5`, `quantity > 0`, `total >= 0`.
+5. **`transform_gold`**: ejecuta `sql/gold/*.sql` construyendo el modelo dimensional con upserts.
+6. **`validate_gold`**: integridad referencial de los hechos contra las dimensiones y
+   unicidad del grano.
+7. **`publish`**: cierra el registro en `metadata.pipeline_runs` y envía email de éxito
+   si `SMTP_USER` está configurado.
 
-## Flujo del DAG
+Ante cualquier fallo se dispara `on_failure_callback` con email de alerta (si hay SMTP).
 
-1. **`extract_and_load_raw`**: extrae productos y carritos desde [FakeStoreAPI](https://fakestoreapi.com), los transforma y carga en `raw.raw_products` y `raw.raw_sales`.
-2. **`dbt_run`**: ejecuta los modelos de dbt (`staging` y `marts`).
-3. **`dbt_test`**: ejecuta las pruebas de calidad de datos definidas en los archivos `schema.yml`.
-4. **`send_success_email`**: envía un email de confirmación si `SMTP_USER` está configurado.
+## Extracción incremental
 
-Si cualquier tarea falla, se dispara el `on_failure_callback` que envía un email de alerta (también condicionado a `SMTP_USER`).
+| Tabla | Watermark | Estrategia |
+|-------|-----------|------------|
+| users, products, carts, orders, payments | `updated_at` | Incremental |
+| reviews | `created_at` | Incremental (append-only) |
+| cart_items | `added_at` | Incremental (append-only) |
+| addresses, categories, product_variants, product_images, order_items | — | Full reload + upsert |
+
+Los watermarks se guardan en `metadata.pipeline_watermarks` por pipeline y tabla.
 
 ## Tablas resultantes
 
 | Esquema | Tabla | Descripción |
 |---------|-------|-------------|
-| `raw` | `raw_products` | Datos crudos de productos desde la API |
-| `raw` | `raw_sales` | Datos crudos de ventas desde la API |
-| `staging` | `stg_raw_products` | Vista limpia de productos |
-| `staging` | `stg_raw_sales` | Vista limpia de ventas con total calculado |
-| `marts` | `dim_products` | Dimensión de productos |
-| `marts` | `fact_sales` | Tabla de hechos de ventas |
+| `bronze` | 12 tablas (`users` … `payments`) | Datos crudos + metadatos de ingesta |
+| `silver` | `cleaned_*` (12 tablas) | Datos limpios, deduplicados y con integridad |
+| `gold` | `dim_date`, `dim_customer`, `dim_category`, `dim_product`, `dim_variant` | Dimensiones |
+| `gold` | `fact_sales` | Hecho de ventas (grano: una fila por variante dentro de una línea de orden) |
+| `gold` | `fact_orders` | Hecho de órdenes (grano: una fila por orden) |
+| `gold` | `fact_payments` | Hecho de pagos (revenue, éxito/fallo por proveedor) |
+| `gold` | `fact_reviews` | Hecho de reseñas (rating promedio, verificadas) |
+| `gold` | `fact_cart_items` | Hecho de ítems en carrito (abandono, productos populares) |
+| `metadata` | `pipeline_runs` | Auditoría de ejecuciones del pipeline |
+| `metadata` | `pipeline_watermarks` | Watermarks de extracción incremental |
+
+## Idempotencia
+
+Reejecutar el DAG (o reintentar una tarea) no duplica datos:
+
+- Bronze usa `ON CONFLICT (id) DO UPDATE` por clave de negocio.
+- Silver se reconstruye con `TRUNCATE + INSERT` dentro de una transacción.
+- Gold usa upserts por clave de negocio/grano.
+- Cada archivo SQL corre dentro de su propia transacción.
 
 ## Verificar resultados
-
-Conecta a PostgreSQL desde el contenedor:
 
 ```bash
 docker compose exec postgres psql -U airflow -d warehouse
 ```
 
-Consulta:
-
 ```sql
-SELECT * FROM marts.fact_sales LIMIT 10;
-SELECT COUNT(*) FROM marts.fact_sales;
-SELECT category, SUM(total_amount) FROM marts.fact_sales GROUP BY category;
+SELECT * FROM gold.fact_sales LIMIT 10;
+
+SELECT d.year, d.month_name, SUM(f.net_amount) AS ventas
+FROM gold.fact_sales f
+JOIN gold.dim_date d ON d.date_key = f.date_key
+GROUP BY d.year, d.month_name;
+
+SELECT * FROM metadata.pipeline_runs ORDER BY started_at DESC LIMIT 5;
+SELECT * FROM metadata.pipeline_watermarks;
+```
+
+La base OLTP de origen queda expuesta en el puerto 5433:
+
+```bash
+docker compose exec source-db psql -U ecommerce -d ecommerce
+```
+
+## Tests
+
+```bash
+pip install -r requirements.txt
+python -m pytest tests/unit
 ```
 
 ## Detener el entorno
@@ -158,11 +215,11 @@ SELECT category, SUM(total_amount) FROM marts.fact_sales GROUP BY category;
 docker compose down -v
 ```
 
-El flag `-v` elimina los volúmenes (base de datos y logs). Úsalo con cuidado.
+El flag `-v` elimina los volúmenes (ambas bases de datos y logs). Úsalo con cuidado.
 
-## Notas importantes
+## Notas
 
 - El DAG usa `catchup=False` para no generar ejecuciones históricas.
-- La API de FakeStoreAPI es pública y gratuita; si falla, el DAG reportará el error.
-- Las notificaciones por email requieren configurar correctamente las variables SMTP.
-- Los artefactos de dbt (`target/` y `logs/`) se escriben en `/tmp` durante la ejecución del DAG para evitar conflictos de permisos con los volúmenes montados.
+- `hashed_password` se excluye deliberadamente de la extracción: es un dato sensible sin
+  valor analítico.
+- Las notificaciones por email requieren configurar las variables SMTP en `.env`.

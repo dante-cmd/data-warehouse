@@ -1,0 +1,14 @@
+[project]
+name = "ecommerce-elt"
+version = "1.0.0"
+description = "ELT medallion (bronze/silver/gold) con Airflow, PostgreSQL y SQL"
+requires-python = ">=3.11"
+dependencies = [
+    "psycopg2-binary",
+]
+
+[project.optional-dependencies]
+dev = ["pytest"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

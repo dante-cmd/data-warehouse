@@ -15,22 +15,51 @@ x-airflow-common: &airflow-common
     AIRFLOW__EMAIL__EMAIL_BACKEND: airflow.utils.email.send_email_smtp
     AIRFLOW__WEBSERVER__EXPOSE_CONFIG: 'true'
     PYTHONPATH: /opt/airflow
+    POSTGRES_HOST: ${POSTGRES_HOST:-postgres}
+    POSTGRES_PORT: ${POSTGRES_PORT:-5432}
+    POSTGRES_DB: ${POSTGRES_DB:-warehouse}
+    POSTGRES_USER: ${POSTGRES_USER:-airflow}
+    POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-airflow}
+    SOURCE_POSTGRES_HOST: ${SOURCE_POSTGRES_HOST:-source-db}
+    SOURCE_POSTGRES_PORT: ${SOURCE_POSTGRES_PORT:-5432}
+    SOURCE_POSTGRES_DB: ${SOURCE_POSTGRES_DB:-ecommerce}
+    SOURCE_POSTGRES_USER: ${SOURCE_POSTGRES_USER:-ecommerce}
+    SOURCE_POSTGRES_PASSWORD: ${SOURCE_POSTGRES_PASSWORD:-ecommerce}
+    SQL_DIR: /opt/airflow/sql
     _PIP_ADDITIONAL_REQUIREMENTS: ''
   volumes:
     - ./dags:/opt/airflow/dags
-    - ./etl:/opt/airflow/etl
-    - ./dbt:/opt/airflow/dbt
+    - ./src:/opt/airflow/src
+    - ./sql:/opt/airflow/sql
     - ./data:/opt/airflow/data
   depends_on: &airflow-common-depends-on
     postgres:
       condition: service_healthy
+    source-db:
+      condition: service_healthy
 
 services:
+  source-db:
+    image: postgres:15
+    environment:
+      POSTGRES_USER: ${SOURCE_POSTGRES_USER:-ecommerce}
+      POSTGRES_PASSWORD: ${SOURCE_POSTGRES_PASSWORD:-ecommerce}
+      POSTGRES_DB: ${SOURCE_POSTGRES_DB:-ecommerce}
+    ports:
+      - "5433:5432"
+    volumes:
+      - source_data:/var/lib/postgresql/data
+      - ./scripts/init_source_db.sql:/docker-entrypoint-initdb.d/init_source_db.sql
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "${SOURCE_POSTGRES_USER:-ecommerce}"]
+      interval: 5s
+      retries: 5
+
   postgres:
     image: postgres:15
     environment:
-      POSTGRES_USER: airflow
-      POSTGRES_PASSWORD: airflow
+      POSTGRES_USER: ${POSTGRES_USER:-airflow}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-airflow}
       POSTGRES_DB: airflow
     ports:
       - "5432:5432"
@@ -96,22 +125,6 @@ services:
       airflow-init:
         condition: service_completed_successfully
 
-  dbt:
-    build: .
-    entrypoint: ["/bin/bash", "-c", "tail -f /dev/null"]
-    environment:
-      DBT_PROFILES_DIR: /opt/airflow/dbt
-      POSTGRES_HOST: postgres
-      POSTGRES_PORT: 5432
-      POSTGRES_USER: airflow
-      POSTGRES_PASSWORD: airflow
-      POSTGRES_DB: warehouse
-    volumes:
-      - ./dbt:/opt/airflow/dbt
-      - ./data:/opt/airflow/data
-    depends_on:
-      postgres:
-        condition: service_healthy
-
 volumes:
   postgres_data:
+  source_data:

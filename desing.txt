@@ -1,0 +1,1218 @@
+The key design principle I recommend is:
+
+Extract → Load raw data → Transform inside PostgreSQL → Publish curated data
+
+rather than doing most transformations in Python/Pandas.
+
+A production architecture could look like this:
+
+
+                    ┌─────────────────────┐
+                    │   E-commerce API    │
+                    └──────────┬──────────┘
+                               │
+                         1. Extract
+                               │
+                               ▼
+                    ┌─────────────────────┐
+                    │      Airflow        │
+                    │  Orchestration      │
+                    └──────────┬──────────┘
+                               │
+                         2. Load
+                               │
+                               ▼
+┌─────────────────────────────────────────────────────────┐
+│                     PostgreSQL                           │
+│                                                         │
+│  ┌─────────────┐    ┌─────────────┐    ┌─────────────┐ │
+│  │    BRONZE   │ -> │   SILVER    │ -> │    GOLD     │ │
+│  │             │    │             │    │             │ │
+│  │ Raw data    │    │ Cleaned     │    │ Business    │ │
+│  │ API payloads│    │ normalized   │    │ analytics   │ │
+│  │             │    │             │    │             │ │
+│  └─────────────┘    └─────────────┘    └─────────────┘ │
+└─────────────────────────────────────────────────────────┘
+                               │
+                               ▼
+                     BI / Applications
+1. First: separate OLTP from your ELT
+Your current tables look like an OLTP e-commerce database:
+
+
+users
+addresses
+categories
+products
+product_variants
+product_images
+reviews
+carts
+cart_items
+orders
+order_items
+payments
+I would not transform these tables directly into your analytical model.
+
+Instead, think of your architecture as:
+
+
+                  SOURCE SYSTEM
+                       │
+                       ▼
+              ┌─────────────────┐
+              │ PostgreSQL OLTP  │
+              └────────┬────────┘
+                       │
+                       │ ELT
+                       ▼
+              ┌─────────────────┐
+              │ PostgreSQL DWH  │
+              │                 │
+              │ bronze          │
+              │ silver          │
+              │ gold            │
+              └─────────────────┘
+If your e-commerce PostgreSQL database is the source, ideally your analytical PostgreSQL instance/database should be separate.
+
+For development you can still run everything in Docker.
+
+2. Recommended production architecture
+I would structure the project approximately like this:
+
+
+ecommerce-elt/
+│
+├── docker/
+│   ├── airflow/
+│   │   └── Dockerfile
+│   └── postgres/
+│       └── init/
+│
+├── airflow/
+│   ├── dags/
+│   │   ├── ecommerce_ingestion.py
+│   │   ├── ecommerce_transformation.py
+│   │   └── ecommerce_daily.py
+│   │
+│   ├── plugins/
+│   │
+│   └── include/
+│
+├── src/
+│   ├── extract/
+│   │   ├── api_client.py
+│   │   └── extract_orders.py
+│   │
+│   ├── load/
+│   │   └── postgres_loader.py
+│   │
+│   ├── transform/
+│   │
+│   └── utils/
+│       ├── logging.py
+│       └── config.py
+│
+├── sql/
+│   ├── bronze/
+│   ├── silver/
+│   └── gold/
+│
+├── tests/
+│   ├── unit/
+│   └── integration/
+│
+├── config/
+│
+├── .env
+├── .env.example
+├── docker-compose.yml
+├── requirements.txt
+├── pyproject.toml
+└── README.md
+However, I would make one important distinction:
+
+Airflow should orchestrate Python/SQL, not contain your entire ETL logic.
+
+3. Bronze layer
+The Bronze layer should preserve the source data as faithfully as possible.
+
+For example:
+
+
+bronze.users
+bronze.addresses
+bronze.categories
+bronze.products
+bronze.product_variants
+bronze.product_images
+bronze.reviews
+bronze.carts
+bronze.cart_items
+bronze.orders
+bronze.order_items
+bronze.payments
+But production Bronze tables should contain metadata about ingestion.
+
+For example:
+
+SQL
+
+CREATE TABLE bronze.orders (
+    id BIGINT,
+    user_id BIGINT,
+    status VARCHAR(30),
+    shipping_address TEXT,
+    subtotal NUMERIC(12,2),
+    shipping_cost NUMERIC(12,2),
+    tax_amount NUMERIC(12,2),
+    discount_amount NUMERIC(12,2),
+    total NUMERIC(12,2),
+    coupon_code VARCHAR(50),
+    notes TEXT,
+    created_at TIMESTAMPTZ,
+    updated_at TIMESTAMPTZ,
+
+    -- ingestion metadata
+    _ingested_at TIMESTAMPTZ NOT NULL,
+    _source VARCHAR(100) NOT NULL,
+    _batch_id UUID NOT NULL
+);
+Those metadata columns become extremely useful.
+
+For example:
+
+
+_ingested_at
+_source
+_batch_id
+allow you to answer:
+
+When did this record enter the warehouse?
+
+Which pipeline execution loaded it?
+
+Where did it come from?
+
+4. Don't blindly overwrite Bronze
+One of the biggest production decisions is incremental ingestion.
+
+For example, suppose your source has:
+
+
+orders
+-------------------------
+id   updated_at
+1    2026-09-01 10:00
+2    2026-09-01 11:00
+3    2026-09-01 12:00
+Tomorrow you shouldn't necessarily reload everything.
+
+Instead:
+
+
+last successful extraction
+             │
+             ▼
+updated_at > watermark
+             │
+             ▼
+extract changed records
+You can maintain a control table:
+
+SQL
+
+CREATE TABLE metadata.pipeline_watermarks (
+    pipeline_name VARCHAR(100) PRIMARY KEY,
+    table_name VARCHAR(100) NOT NULL,
+    last_watermark TIMESTAMPTZ,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+Then:
+
+
+orders
+   │
+   │ updated_at > last_watermark
+   ▼
+new/changed orders
+This makes your pipeline incremental instead of full-refresh.
+
+5. Airflow orchestration
+Airflow should control the workflow.
+
+For example:
+
+
+extract
+   │
+   ▼
+load_bronze
+   │
+   ▼
+validate_bronze
+   │
+   ▼
+transform_silver
+   │
+   ▼
+validate_silver
+   │
+   ▼
+transform_gold
+   │
+   ▼
+validate_gold
+   │
+   ▼
+publish
+An Airflow DAG could conceptually be:
+
+Python
+
+Run
+extract >> load_bronze >> validate_bronze
+validate_bronze >> silver >> validate_silver
+validate_silver >> gold >> validate_gold
+The important point is that Airflow isn't your transformation engine.
+
+It orchestrates:
+
+
+Python
+SQL
+PostgreSQL
+6. Silver layer
+Silver is where you clean and standardize the data.
+
+For example:
+
+
+bronze.orders
+       │
+       ▼
+silver.orders
+You could enforce:
+
+correct data types
+
+null handling
+
+valid statuses
+
+duplicate removal
+
+standard naming
+
+business keys
+
+referential integrity
+
+data quality rules
+
+Example:
+
+SQL
+
+CREATE TABLE silver.orders AS
+
+SELECT DISTINCT ON (id)
+    id,
+    user_id,
+    LOWER(TRIM(status)) AS status,
+    subtotal,
+    shipping_cost,
+    tax_amount,
+    discount_amount,
+    total,
+    coupon_code,
+    created_at,
+    updated_at
+FROM bronze.orders
+ORDER BY id, _ingested_at DESC;
+The Bronze layer says:
+
+"This is what the source gave me."
+
+Silver says:
+
+"This is the clean, trustworthy representation of the source."
+
+7. Silver should probably remain relatively normalized
+Your source model is already highly normalized.
+
+For example:
+
+
+products
+    │
+    ├── product_variants
+    ├── product_images
+    └── reviews
+and:
+
+
+orders
+    │
+    └── order_items
+You can retain relationships in Silver.
+
+For example:
+
+
+silver.users
+silver.products
+silver.product_variants
+silver.orders
+silver.order_items
+silver.payments
+This gives you a clean operational representation.
+
+8. Gold is where things get interesting
+Gold should represent business concepts, not necessarily source tables.
+
+For an e-commerce analytics warehouse, I'd recommend a dimensional model.
+
+For example:
+
+
+                 dim_customer
+                      │
+                      │
+                      ▼
+dim_date ─────── fact_sales ─────── dim_product
+                      │
+                      │
+                      ▼
+                 dim_payment
+Potential Gold tables:
+
+
+dim_date
+dim_customer
+dim_product
+dim_category
+dim_variant
+dim_payment_method
+
+fact_sales
+fact_payments
+fact_orders
+9. Your main fact table
+Your most important analytical fact is probably:
+
+
+fact_sales
+based primarily on:
+
+
+orders
+order_items
+For example:
+
+SQL
+
+CREATE TABLE gold.fact_sales (
+    sales_key BIGSERIAL PRIMARY KEY,
+
+    order_id BIGINT NOT NULL,
+    order_item_id BIGINT NOT NULL,
+
+    date_key INTEGER NOT NULL,
+    customer_key BIGINT,
+    product_key BIGINT,
+    variant_key BIGINT,
+
+    quantity INTEGER NOT NULL,
+
+    unit_price NUMERIC(12,2) NOT NULL,
+    gross_amount NUMERIC(12,2) NOT NULL,
+    discount_amount NUMERIC(12,2) NOT NULL,
+    net_amount NUMERIC(12,2) NOT NULL
+);
+Then your BI layer can ask:
+
+SQL
+
+SELECT
+    date_key,
+    product_key,
+    SUM(quantity),
+    SUM(net_amount)
+FROM gold.fact_sales
+GROUP BY
+    date_key,
+    product_key;
+instead of repeatedly joining:
+
+
+orders
+order_items
+products
+categories
+users
+payments
+...
+10. Important: define the grain
+This is one of the most important concepts in dimensional modeling.
+
+For:
+
+
+fact_sales
+define the grain explicitly:
+
+One row represents one product variant within one order line.
+
+Therefore:
+
+
+Order 1001
+ ├── Product A × 2
+ ├── Product B × 1
+ └── Product C × 3
+becomes:
+
+
+fact_sales
+
+order_id | product | quantity
+---------|---------|---------
+1001     | A       | 2
+1001     | B       | 1
+1001     | C       | 3
+This prevents many analytical errors.
+
+11. Dimensions
+dim_customer
+Derived from:
+
+
+users
+addresses
+Something like:
+
+
+customer_key
+customer_id
+first_name
+last_name
+email
+city
+state
+country
+Potentially using SCD Type 2 if customer attributes need historical tracking.
+
+dim_product
+Derived from:
+
+
+products
+product_variants
+categories
+Potential structure:
+
+
+product_key
+product_id
+product_name
+category_id
+category_name
+variant_id
+sku
+size
+color
+base_price
+Depending on your analytical requirements, you might keep product and variant as separate dimensions.
+
+dim_date
+This should almost certainly exist.
+
+For example:
+
+
+date_key
+date
+year
+quarter
+month
+month_name
+week
+day
+day_of_week
+is_weekend
+Example:
+
+
+20260907
+2026-09-07
+2026
+3
+9
+September
+37
+Monday
+false
+This makes time-based analytics much easier.
+
+12. Payment fact
+You can have:
+
+
+fact_payments
+based on:
+
+
+payments
+with:
+
+
+payment_key
+order_id
+date_key
+customer_key
+payment_status
+provider
+amount
+currency
+This allows analysis such as:
+
+
+Revenue
+Payment success rate
+Payment failures
+Revenue by payment provider
+Refund/failure trends
+13. What happens to carts?
+Carts are different from sales.
+
+You could create:
+
+
+fact_cart_items
+with a grain like:
+
+One row = one product variant added to a cart.
+
+This enables:
+
+
+Cart abandonment
+Add-to-cart rate
+Popular products
+Cart size
+However, you should first decide whether historical cart state is important.
+
+If you only retain the current cart state, you cannot reconstruct historical behavior.
+
+For analytics, you'd potentially want cart events/snapshots rather than only the operational carts table.
+
+14. Reviews
+You could create:
+
+
+fact_reviews
+with:
+
+
+review_key
+date_key
+customer_key
+product_key
+rating
+is_verified_purchase
+Then you can calculate:
+
+
+Average rating
+Rating distribution
+Reviews per product
+Verified vs non-verified reviews
+Rating trends
+15. Complete Medallion architecture
+I'd structure yours like this:
+
+
+                    SOURCE
+                      │
+                      ▼
+             ┌─────────────────┐
+             │ PostgreSQL OLTP  │
+             └────────┬────────┘
+                      │
+                      │ Extract
+                      ▼
+              ┌───────────────┐
+              │    AIRFLOW    │
+              └───────┬───────┘
+                      │
+                      │ Load
+                      ▼
+┌──────────────────────────────────────────┐
+│                BRONZE                    │
+│                                          │
+│ users                                    │
+│ addresses                                │
+│ categories                               │
+│ products                                 │
+│ product_variants                         │
+│ product_images                           │
+│ reviews                                  │
+│ carts                                    │
+│ cart_items                               │
+│ orders                                   │
+│ order_items                              │
+│ payments                                 │
+└────────────────────┬─────────────────────┘
+                     │
+                     │ Transform
+                     ▼
+┌──────────────────────────────────────────┐
+│                 SILVER                    │
+│                                          │
+│ cleaned_users                            │
+│ cleaned_products                         │
+│ cleaned_variants                         │
+│ cleaned_orders                           │
+│ cleaned_order_items                     │
+│ cleaned_payments                         │
+│ ...                                      │
+└────────────────────┬─────────────────────┘
+                     │
+                     │ Business transformations
+                     ▼
+┌──────────────────────────────────────────┐
+│                  GOLD                    │
+│                                          │
+│ dim_date                                 │
+│ dim_customer                             │
+│ dim_product                              │
+│ dim_category                             │
+│                                          │
+│ fact_sales                               │
+│ fact_orders                              │
+│ fact_payments                            │
+│ fact_reviews                             │
+│ fact_cart_items                          │
+└────────────────────┬─────────────────────┘
+                     │
+                     ▼
+             ┌───────────────┐
+             │ BI / Analytics│
+             │ Power BI etc. │
+             └───────────────┘
+16. Production workflow
+I'd implement the production process in these stages.
+
+Phase 1 — Infrastructure
+Set up:
+
+
+Docker
+PostgreSQL
+Airflow
+Python
+with separate services:
+
+
+postgres
+airflow-webserver
+airflow-scheduler
+airflow-worker
+airflow-triggerer
+airflow-init
+For a serious Airflow deployment, I'd use CeleryExecutor + Redis/RabbitMQ or Kubernetes rather than treating Airflow as a single container.
+
+Phase 2 — Configuration
+Never hard-code:
+
+Python
+
+Run
+DB_PASSWORD = "password123"
+Use:
+
+
+environment variables
+Docker secrets
+Airflow Connections
+Secret manager
+For example:
+
+
+POSTGRES_HOST
+POSTGRES_PORT
+POSTGRES_DB
+POSTGRES_USER
+POSTGRES_PASSWORD
+Phase 3 — Extraction
+Python handles:
+
+
+API authentication
+pagination
+rate limits
+HTTP retries
+timeouts
+incremental extraction
+response validation
+logging
+For example:
+
+
+API
+ │
+ ├── page 1
+ ├── page 2
+ ├── page 3
+ └── ...
+You should implement:
+
+
+retry
+exponential backoff
+timeout
+pagination
+idempotency
+Phase 4 — Bronze loading
+Load the extracted records into:
+
+
+bronze.*
+with metadata:
+
+
+_batch_id
+_ingested_at
+_source
+Don't perform significant business transformations here.
+
+Phase 5 — Data quality
+Before Silver:
+
+
+Bronze
+  │
+  ▼
+DQ checks
+Examples:
+
+
+orders.id IS NOT NULL
+order_items.order_id exists
+payments.order_id exists
+rating BETWEEN 1 AND 5
+quantity > 0
+total >= 0
+If critical checks fail:
+
+
+FAIL DAG
+rather than silently publishing bad data.
+
+Phase 6 — Silver transformations
+Use SQL as much as possible:
+
+
+bronze
+   ↓
+SQL
+   ↓
+silver
+This is the T in ELT.
+
+PostgreSQL is very good at this.
+
+Phase 7 — Gold transformations
+Build your dimensional model:
+
+
+Silver
+   │
+   ├── dimensions
+   │
+   └── facts
+and define business metrics.
+
+For example:
+
+
+gross_sales
+discounts
+net_sales
+average_order_value
+orders
+units_sold
+17. Incremental processing
+For production, I would not run:
+
+SQL
+
+DROP TABLE gold.fact_sales;
+CREATE TABLE gold.fact_sales AS ...
+every day.
+
+Instead:
+
+
+Initial load
+     │
+     ▼
+Full historical load
+     │
+     ▼
+Incremental loads
+For example:
+
+
+2026-09-07
+    │
+    ├── new orders
+    ├── modified orders
+    └── new payments
+Then merge/upsert.
+
+PostgreSQL gives you:
+
+SQL
+
+INSERT ...
+ON CONFLICT (...)
+DO UPDATE ...
+which is useful here.
+
+18. Idempotency
+This is absolutely critical for Airflow.
+
+Suppose:
+
+
+DAG runs
+    ↓
+Bronze loads successfully
+    ↓
+Silver fails
+Airflow retries.
+
+You must not end up with duplicated data.
+
+Your pipeline should be designed so:
+
+
+run #1
+run #2
+run #3
+produces the same final state as:
+
+
+run #1
+when the source hasn't changed.
+
+This is idempotency.
+
+Use:
+
+
+primary keys
+unique constraints
+batch IDs
+watermarks
+UPSERT/MERGE
+transaction boundaries
+19. Logging and observability
+Production should record:
+
+
+pipeline
+DAG
+task
+execution_id
+batch_id
+start_time
+end_time
+rows_extracted
+rows_loaded
+rows_inserted
+rows_updated
+rows_rejected
+status
+error_message
+A metadata table can look like:
+
+SQL
+
+CREATE TABLE metadata.pipeline_runs (
+    run_id UUID PRIMARY KEY,
+    pipeline_name VARCHAR(100) NOT NULL,
+    started_at TIMESTAMPTZ NOT NULL,
+    finished_at TIMESTAMPTZ,
+    status VARCHAR(30) NOT NULL,
+    rows_extracted BIGINT,
+    rows_loaded BIGINT,
+    rows_rejected BIGINT,
+    error_message TEXT
+);
+This becomes extremely useful in production.
+
+20. Testing
+You should have at least three levels.
+
+Unit tests
+Test Python:
+
+
+API client
+pagination
+parsing
+configuration
+utility functions
+with:
+
+
+pytest
+Integration tests
+Test:
+
+
+Python → PostgreSQL
+Airflow → PostgreSQL
+SQL transformations
+Docker is excellent for this.
+
+Data quality tests
+Test:
+
+
+PK uniqueness
+FK validity
+NULL constraints
+accepted values
+numeric ranges
+row counts
+freshness
+21. Airflow DAG structure
+I'd avoid creating one gigantic DAG.
+
+Instead:
+
+
+DAG 1
+ecommerce_ingestion
+
+API
+ ↓
+Bronze
+Then:
+
+
+DAG 2
+ecommerce_transformation
+
+Bronze
+ ↓
+Silver
+ ↓
+Gold
+Or, for a smaller project:
+
+
+ecommerce_daily
+
+extract
+   ↓
+bronze
+   ↓
+silver
+   ↓
+gold
+   ↓
+quality checks
+The second is simpler initially.
+
+22. Scheduling
+For example:
+
+
+Every day
+02:00
+    │
+    ▼
+ecommerce_daily
+But don't rely exclusively on the schedule.
+
+Use:
+
+
+schedule
++
+dependencies
++
+data availability
+For example:
+
+
+source available
+      ↓
+ingestion
+      ↓
+transformation
+23. Error handling
+Production pipeline:
+
+
+API
+ │
+ ├── timeout ──────► retry
+ │
+ ├── 429 ──────────► backoff + retry
+ │
+ ├── 500 ──────────► retry
+ │
+ └── 400 ──────────► fail + alert
+Then:
+
+
+PostgreSQL
+ │
+ ├── transient error ──► retry
+ │
+ └── data quality error ► fail pipeline
+24. Recommended technology responsibilities
+I would assign responsibilities like this:
+
+Technology	Responsibility
+Docker	Infrastructure/runtime
+PostgreSQL	Storage + transformations
+Python	Extraction + API interaction
+Airflow	Orchestration
+SQL	ELT transformations
+pytest	Python testing
+Git	Version control
+CI/CD	Automated testing/deployment
+Power BI	Analytics/BI
+
+And importantly:
+
+Don't use Pandas as the primary transformation engine for your warehouse.
+
+For a production ELT, prefer:
+
+
+Python → extract/load
+PostgreSQL SQL → transform
+rather than:
+
+
+Python → extract
+Pandas → transform everything
+Python → load
+Pandas is still useful for specialized processing, but PostgreSQL should handle relational transformations.
+
+25. One improvement I'd make to your source model
+Your current:
+
+
+orders.shipping_address TEXT
+is convenient for historical preservation, but analytically I'd consider storing structured shipping information too.
+
+For example:
+
+
+shipping_country
+shipping_state
+shipping_city
+shipping_postal_code
+Why?
+
+Because otherwise you have to parse:
+
+
+shipping_address
+for geographical analytics.
+
+More importantly, don't simply join an order to the user's current addresses record. An order should preserve the address that existed at the time of purchase.
+
+26. Recommended final architecture
+For your specific project, I'd start with:
+
+
+                    ┌──────────────┐
+                    │ E-commerce   │
+                    │ API / OLTP   │
+                    └──────┬───────┘
+                           │
+                           ▼
+                    ┌──────────────┐
+                    │   Python     │
+                    │ API Extractor│
+                    └──────┬───────┘
+                           │
+                           ▼
+                    ┌──────────────┐
+                    │   Airflow    │
+                    │ Orchestrator │
+                    └──────┬───────┘
+                           │
+                           ▼
+              ┌─────────────────────────┐
+              │       PostgreSQL        │
+              │                         │
+              │  ┌──────────────────┐  │
+              │  │ BRONZE           │  │
+              │  │ raw + metadata   │  │
+              │  └────────┬─────────┘  │
+              │           ↓            │
+              │  ┌──────────────────┐  │
+              │  │ SILVER           │  │
+              │  │ clean + standard │  │
+              │  └────────┬─────────┘  │
+              │           ↓            │
+              │  ┌──────────────────┐  │
+              │  │ GOLD             │  │
+              │  │ facts + dims     │  │
+              │  └──────────────────┘  │
+              └────────────┬────────────┘
+                           │
+                           ▼
+                    ┌──────────────┐
+                    │   Power BI   │
+                    │   Analytics  │
+                    └──────────────┘
+The production sequence I'd actually implement
+
+01. Docker infrastructure
+        ↓
+02. PostgreSQL source/warehouse
+        ↓
+03. Airflow configuration
+        ↓
+04. Python API client
+        ↓
+05. Incremental extraction
+        ↓
+06. Bronze ingestion
+        ↓
+07. Data quality checks
+        ↓
+08. Silver transformations
+        ↓
+09. Silver quality checks
+        ↓
+10. Gold dimensional model
+        ↓
+11. Gold quality checks
+        ↓
+12. Incremental/UPSERT strategy
+        ↓
+13. Logging + metadata
+        ↓
+14. Alerts/retries
+        ↓
+15. pytest + integration tests
+        ↓
+16. CI/CD
+        ↓
+17. Production deployment
+        ↓
+18. Monitoring
+For your particular schema, I would make the next design step the actual database architecture: source/bronze/silver/gold schemas, the exact Silver tables, the fact_sales grain, dimensions, incremental strategy, and then the Airflow DAG + Docker Compose + Python project structure. That will give you a concrete production-ready blueprint rather than just a conceptual Medallion architecture.
