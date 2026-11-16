@@ -45,6 +45,7 @@ def get_settings() -> Settings:
         postgres_db=os.getenv("POSTGRES_DB", "warehouse"),
         postgres_user=os.getenv("POSTGRES_USER", "airflow"),
         postgres_password=_required("POSTGRES_PASSWORD"),
+
         source_host=os.getenv("SOURCE_POSTGRES_HOST", "source-db"),
         source_port=int(os.getenv("SOURCE_POSTGRES_PORT", "5432")),
         source_db=os.getenv("SOURCE_POSTGRES_DB", "ecommerce"),

@@ -1,60 +1,110 @@
 x-airflow-common: &airflow-common
   build: .
+  # Reusable block of environment variables for all Airflow services.
+  # "&airflow-common-env" defines a YAML anchor; other services pull it in
+  # with "<<: *airflow-common-env" instead of repeating the whole list.
   environment: &airflow-common-env
+    # ── Airflow core ──────────────────────────────────────────────────────────
+    # Executor that runs tasks as parallel processes on the same machine.
+    # Simple, no Celery/Redis needed; good for local dev and small setups.
     AIRFLOW__CORE__EXECUTOR: LocalExecutor
+    # Metadata database connection (stores DAG runs, task states, users, etc.).
+    # Format: driver://user:password@host/database. "postgres" is the Compose
+    # service name, resolved through Docker's internal DNS.
     AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://airflow:airflow@postgres/airflow
+    # Key used to encrypt connections/variables stored in the metadata DB.
+    # Empty means no encryption. Set a real key outside of local dev.
     AIRFLOW__CORE__FERNET_KEY: ''
+    # New DAGs start paused, so nothing runs until you enable it in the UI.
     AIRFLOW__CORE__DAGS_ARE_PAUSED_AT_CREATION: 'true'
+    # Don't load Airflow's built-in example DAGs (keeps the UI clean).
     AIRFLOW__CORE__LOAD_EXAMPLES: 'false'
+    # Lets REST API clients authenticate with username/password (HTTP basic auth).
     AIRFLOW__API__AUTH_BACKENDS: 'airflow.api.auth.backend.basic_auth'
+
+    # ── Email / SMTP (for alert and failure emails) ───────────────────────────
+    # ${VAR:-default} reads VAR from your shell or .env file and falls back to
+    # the default if it is unset or empty.
     AIRFLOW__SMTP__SMTP_HOST: ${SMTP_HOST:-smtp.gmail.com}
-    AIRFLOW__SMTP__SMTP_PORT: ${SMTP_PORT:-587}
-    AIRFLOW__SMTP__SMTP_USER: ${SMTP_USER:-}
-    AIRFLOW__SMTP__SMTP_PASSWORD: ${SMTP_PASSWORD:-}
-    AIRFLOW__SMTP__SMTP_MAIL_FROM: ${SMTP_USER:-}
+    AIRFLOW__SMTP__SMTP_PORT: ${SMTP_PORT:-587}            # 587 = STARTTLS
+    AIRFLOW__SMTP__SMTP_USER: ${SMTP_USER:-}               # SMTP login (empty by default)
+    AIRFLOW__SMTP__SMTP_PASSWORD: ${SMTP_PASSWORD:-}       # For Gmail, use an app password
+    AIRFLOW__SMTP__SMTP_MAIL_FROM: ${SMTP_USER:-}          # "From" address, same as the login
+    # Function Airflow uses to send emails (via the SMTP settings above).
     AIRFLOW__EMAIL__EMAIL_BACKEND: airflow.utils.email.send_email_smtp
+
+    # ── Webserver ─────────────────────────────────────────────────────────────
+    # Shows the Airflow configuration in the UI (Admin > Configurations).
+    # Convenient for debugging, but can leak settings. Disable in production.
     AIRFLOW__WEBSERVER__EXPOSE_CONFIG: 'true'
+    # Key used by the webserver to authenticate when fetching task logs from a
+    # worker/scheduler log server (port 8793). All Airflow components MUST
+    # share the same value, otherwise log serving fails with 403 FORBIDDEN.
+    # If unset, each container generates a random key at startup, which breaks it.
+    # Set a real random value outside of local dev.
+    AIRFLOW__WEBSERVER__SECRET_KEY: ${AIRFLOW_SECRET_KEY:-dev-only-secret-key-change-me}
+
+    # ── Python ────────────────────────────────────────────────────────────────
+    # Adds /opt/airflow to the import path so DAGs can do "from src... import ...".
     PYTHONPATH: /opt/airflow
+
+    # ── Destination database (the data warehouse your pipelines write to) ─────
     POSTGRES_HOST: ${POSTGRES_HOST:-postgres}
     POSTGRES_PORT: ${POSTGRES_PORT:-5432}
     POSTGRES_DB: ${POSTGRES_DB:-warehouse}
     POSTGRES_USER: ${POSTGRES_USER:-airflow}
     POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-airflow}
+
+    # ── Source database (where the data is extracted from, e.g. e-commerce) ───
     SOURCE_POSTGRES_HOST: ${SOURCE_POSTGRES_HOST:-source-db}
     SOURCE_POSTGRES_PORT: ${SOURCE_POSTGRES_PORT:-5432}
     SOURCE_POSTGRES_DB: ${SOURCE_POSTGRES_DB:-ecommerce}
     SOURCE_POSTGRES_USER: ${SOURCE_POSTGRES_USER:-ecommerce}
     SOURCE_POSTGRES_PASSWORD: ${SOURCE_POSTGRES_PASSWORD:-ecommerce}
+
+    # ── Project paths ─────────────────────────────────────────────────────────
+    # Folder inside the container where the SQL files live (mounted below).
     SQL_DIR: /opt/airflow/sql
+    # Extra pip packages the official image installs at startup. Empty = none.
+    # Fine for quick tests; for real use, bake packages into the image instead.
     _PIP_ADDITIONAL_REQUIREMENTS: ''
+
+  # Bind mounts: host folder (left) -> container path (right).
+  # Edits on your machine show up in the container immediately, no rebuild needed.
   volumes:
-    - ./dags:/opt/airflow/dags
-    - ./src:/opt/airflow/src
-    - ./sql:/opt/airflow/sql
-    - ./data:/opt/airflow/data
+  - ./dags:/opt/airflow/dags     # DAG definitions Airflow scans for pipelines
+  - ./src:/opt/airflow/src       # Your Python modules (extract/transform/load code)
+  - ./sql:/opt/airflow/sql       # SQL scripts used by the tasks
+  - ./data:/opt/airflow/data     # Local data files (inputs/outputs)
+  # La base OLTP vive en el compose del proyecto ecommerce-api; nos
+  # conectamos a su red para resolverla por nombre (ecommerce-db).
+  networks:
+    - default
+    # - ecommerce-api_default
   depends_on: &airflow-common-depends-on
     postgres:
       condition: service_healthy
-    source-db:
-      condition: service_healthy
+    # source-db:
+    #   condition: service_healthy
 
 services:
-  source-db:
-    image: postgres:15
-    environment:
-      POSTGRES_USER: ${SOURCE_POSTGRES_USER:-ecommerce}
-      POSTGRES_PASSWORD: ${SOURCE_POSTGRES_PASSWORD:-ecommerce}
-      POSTGRES_DB: ${SOURCE_POSTGRES_DB:-ecommerce}
-    ports:
-      - "5433:5432"
-    volumes:
-      - source_data:/var/lib/postgresql/data
-      - ./scripts/init_source_db.sql:/docker-entrypoint-initdb.d/init_source_db.sql
-    healthcheck:
-      test: ["CMD", "pg_isready", "-U", "${SOURCE_POSTGRES_USER:-ecommerce}"]
-      interval: 5s
-      retries: 5
+  # source-db:
+  #   image: postgres:15
+  #   environment:
+  #     POSTGRES_USER: ${SOURCE_POSTGRES_USER:-ecommerce}
+  #     POSTGRES_PASSWORD: ${SOURCE_POSTGRES_PASSWORD:-ecommerce}
+  #     POSTGRES_DB: ${SOURCE_POSTGRES_DB:-ecommerce}
+  #   ports:
+  #     - "5433:5432"
+  #   volumes:
+  #     - source_data:/var/lib/postgresql/data
+  #     - ./scripts/init_source_db.sql:/docker-entrypoint-initdb.d/init_source_db.sql
+  #   healthcheck:
+  #     test: ["CMD", "pg_isready", "-U", "${SOURCE_POSTGRES_USER:-ecommerce}"]
+  #     interval: 5s
+  #     retries: 5
 
+  # Postgres database for Airflow metadata (stores DAG runs, task states, users, etc.).
   postgres:
     image: postgres:15
     environment:
@@ -125,6 +175,10 @@ services:
       airflow-init:
         condition: service_completed_successfully
 
+# networks:
+#   ecommerce-api_default:
+#     external: true
+
 volumes:
   postgres_data:
-  source_data:
+  # source_data:

@@ -5,10 +5,15 @@
 -- metadatos, pero aislada en la base `warehouse`. El origen es la base OLTP
 -- de e-commerce (servicio `source-db` en docker-compose).
 
+-- Crear base de datos
 CREATE DATABASE warehouse;
 
+-- Conectarse a la base de datos warehouse
 \c warehouse;
 
+-- ---------------------------------------------------------------------------
+-- Crear esquemas
+-- --------------------------------------------------------------------------- 
 CREATE SCHEMA IF NOT EXISTS bronze;
 CREATE SCHEMA IF NOT EXISTS silver;
 CREATE SCHEMA IF NOT EXISTS gold;

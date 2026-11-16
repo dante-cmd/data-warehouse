@@ -53,10 +53,12 @@ def extract_and_load_bronze(**context):
     """Extrae las 12 tablas del OLTP (incremental por watermark cuando aplica)
     y carga en bronze con upserts idempotentes."""
     batch_id = new_batch_id()
+    # Abrimos conexiones a la base de datos destino (data warehouse) y origen (OLTP)
     wh = get_connection()
     src = get_source_connection()
 
     try:
+        # Abrimos un registro de ejecución en metadata.pipeline_runs
         record_run_start(wh, batch_id, PIPELINE_NAME)
         total_extracted = 0
         total_loaded = 0
@@ -73,6 +75,7 @@ def extract_and_load_bronze(**context):
                 if new_watermark is not None:
                     update_watermark(wh, PIPELINE_NAME, table.name, new_watermark)
     except Exception as exc:
+        # registramos el fallo en metadata.pipeline_runs y propagamos la excepción
         record_run_finish(wh, batch_id, "FAILED", error_message=str(exc))
         raise
     finally:

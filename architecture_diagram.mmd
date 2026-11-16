@@ -1,0 +1,45 @@
+flowchart TB
+    %% ===================== Sources =====================
+    OLTP[("PostgreSQL 15 · source-db :5433<br/>DB: ecommerce — 12 tablas OLTP<br/>users, products, orders, payments, ...")]
+
+    %% ===================== Airflow =====================
+    subgraph AF["Apache Airflow 2.9.1 (LocalExecutor) — DAG ecommerce_daily @ 02:00"]
+        direction TB
+        LB["load_bronze<br/><i>src.extract + src.load (psycopg2)</i><br/>extracción incremental por watermark<br/>+ upsert idempotente"] --> VB["validate_bronze<br/><i>src.pipeline.run_dq_check</i><br/>ids no nulos, tablas núcleo no vacías"]
+        VB --> TS["transform_silver<br/><i>src.transform.sql_runner</i><br/>ejecuta sql/silver/*.sql<br/>DISTINCT ON, normalización, filtros"]
+        TS --> VS["validate_silver<br/><i>DQ checks</i><br/>unicidad, FKs, rating 1–5,<br/>quantity &gt; 0, total &gt;= 0"]
+        VS --> TG["transform_gold<br/><i>src.transform.sql_runner</i><br/>ejecuta sql/gold/*.sql<br/>modelo dimensional con upserts"]
+        TG --> VG["validate_gold<br/><i>DQ checks</i><br/>FKs hechos → dimensiones,<br/>unicidad del grano"]
+        VG --> P["publish<br/><i>src.pipeline.record_run_finish</i><br/>cierra pipeline_runs + email de éxito"]
+    end
+
+    %% ===================== Warehouse =====================
+    subgraph WH["PostgreSQL 15 · warehouse :5432<br/>Transformaciones SQL dentro de PostgreSQL (sin pandas/dbt)"]
+        direction TB
+        subgraph BRZ["bronze — datos crudos + metadatos de ingesta (_batch_id, _ingested_at, _source)"]
+            B1["12 tablas: users … payments"]
+        end
+        subgraph SLV["silver — cleaned_* limpias, deduplicadas, integridad referencial"]
+            S1["12 tablas: cleaned_users … cleaned_payments"]
+        end
+        subgraph GLD["gold — modelo dimensional (estrella)"]
+            DIM["Dimensiones<br/>dim_date · dim_customer · dim_category<br/>dim_product · dim_variant"]
+            FACT["Hechos<br/>fact_sales · fact_orders · fact_payments<br/>fact_reviews · fact_cart_items"]
+        end
+        subgraph META["metadata — auditoría y control"]
+            PR["pipeline_runs<br/>(ejecuciones del pipeline)"]
+            PW["pipeline_watermarks<br/>(extracción incremental)"]
+        end
+    end
+
+    %% ===================== Flows =====================
+    OLTP -->|"1. Extract — incremental (watermark) o full reload"| LB
+    LB -->|"2. Load — INSERT … ON CONFLICT DO UPDATE"| BRZ
+    TS -->|"3. Transform — TRUNCATE + INSERT en transacción"| SLV
+    TG -->|"4. Transform — upsert por clave de negocio / grano"| GLD
+    LB -.->|"lee/actualiza watermarks"| PW
+    P -.->|"registra éxito/fallo"| PR
+    GLD -->|"5. Publish — datos curados"| BI["BI / Analytics<br/>(psql, dashboards, reporting)"]
+
+    P -.->|"email de éxito (SMTP)"| MAIL[("Notificaciones email")]
+    AF -.->|"on_failure_callback — alerta (SMTP)"| MAIL
